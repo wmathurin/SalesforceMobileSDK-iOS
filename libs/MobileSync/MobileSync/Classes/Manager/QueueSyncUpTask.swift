@@ -653,7 +653,7 @@ public class QueueSyncUpTask: SFSyncTask {
             if parkDependant(entry) { replay(from: next) }
             return
         }
-        if let field = queueTarget?.externalIdFieldName(), !field.isEmpty, let raw = fields[field], isBlockedUpsertKey(type: type, field: field, raw: raw) {
+        if let field = queueTarget?.externalIdFieldName(), !field.isEmpty, let raw = fields[field], blocks.isBlockedUpsertKey(type: type, field: field, raw: raw) {
             if parkDependant(entry) { replay(from: next) }
             return
         }
