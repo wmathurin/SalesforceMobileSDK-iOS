@@ -282,8 +282,9 @@ class QueueSyncUpOrgTests: SyncManagerTestCase {
         try seedServerRecord(ACCOUNTS_SOUP, id: otherId, type: ACCOUNT_TYPE, fields: [NAME: prefix + "f2"])
         // Name longer than 255 characters: the server answers 400 STRING_TOO_LONG
         try syncManager.updateLocal(soupName: ACCOUNTS_SOUP, id: rejectedId, changes: [NAME: String(repeating: "x", count: 300)])
-        try syncManager.updateLocal(soupName: ACCOUNTS_SOUP, id: rejectedId, changes: ["Description": "later"])
+        // the other record's edit in between keeps the two edits of the rejected one apart (consecutive edits would merge)
         try syncManager.updateLocal(soupName: ACCOUNTS_SOUP, id: otherId, changes: [NAME: prefix + "f2_upd"])
+        try syncManager.updateLocal(soupName: ACCOUNTS_SOUP, id: rejectedId, changes: ["Description": "later"])
 
         let sync = try runQueueSync()
 

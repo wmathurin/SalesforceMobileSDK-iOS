@@ -2763,6 +2763,35 @@ class QueueCoalescingTests: QueueStoreTestCase {
         XCTAssertNil(stored?["Phone"])
     }
 
+    func test_givenMergeIntoTailOfBatchAfterItWasBuilt_whenBatchDispatched_thenStaleBatchAbandonedAndMergedPayloadSentOnce() throws {
+        RecordingQueueTarget.defaultBatchSize = QueueSyncUpTarget.compositeLimit
+        for id in ["acc1", "acc2", "acc3"] {
+            try seedAccount(id)
+            try edit(id, ["Name": "n_\(id)"])
+        }
+        var fired = false
+        QueueSyncUpTask.beforeUpdateRegistered = { [self] _ in
+            // the batch is built and about to register its members: the last entry of the queue is not registered yet
+            if !fired {
+                fired = true
+                try? edit("acc3", ["Phone": "p3"])
+            }
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(try queueEntries().count, 0, "nothing is lost")
+        let sent = patches()
+        XCTAssertEqual(sent.filter { $0.objectId == "acc1" }.count, 1)
+        XCTAssertEqual(sent.filter { $0.objectId == "acc2" }.count, 1)
+        let tail = sent.filter { $0.objectId == "acc3" }
+        XCTAssertEqual(tail.count, 1, "the stale version was never sent")
+        XCTAssertEqual(tail.first?.fields, ["Name": "n_acc3", "Phone": "p3"])
+        XCTAssertTrue(inFlightIds.isEmpty)
+        XCTAssertEqual(flag(try record(Self.accounts, "acc3"), kSyncTargetLocal), false)
+    }
+
     // MARK: 21 batched replay
 
     func test_givenMergedEntries_whenReplayedInBatch_thenOneMemberPerRecord() throws {
