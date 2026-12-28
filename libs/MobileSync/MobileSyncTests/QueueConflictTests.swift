@@ -39,6 +39,8 @@ class QueueStoreTestCase: XCTestCase {
 
     override func setUpWithError() throws {
         RecordingQueueTarget.reset()
+        // The replay tests build queues with several entries for one record: updates are not merged unless a test asks for it
+        SyncQueue.mergesUpdates = false
         SmartStore.removeSharedGlobal(withName: Self.storeName)
         store = try XCTUnwrap(SmartStore.sharedGlobal(withName: Self.storeName))
         try registerRecordSoup(Self.accounts)
@@ -47,6 +49,8 @@ class QueueStoreTestCase: XCTestCase {
     }
 
     override func tearDown() {
+        SyncQueue.mergesUpdates = true
+        SyncQueue.afterMergeWrite = nil
         SyncManager.removeSharedInstance(store: store)
         SmartStore.removeSharedGlobal(withName: Self.storeName)
         RecordingQueueTarget.reset()
@@ -783,7 +787,7 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         _ = store.upsert(entries: [row], forSoupNamed: SyncQueue.soupName)
     }
 
-    private var inFlightIds: Set<NSNumber> { return QueueInFlightCreates.entryIds(store: ObjectIdentifier(store)) }
+    private var inFlightIds: Set<NSNumber> { return QueueInFlightEntries.entryIds(store: ObjectIdentifier(store)) }
 
     /// Starts a queue sync without waiting for it
     private func startQueueSync(target: QueueSyncUpTarget? = nil, mergeMode: SyncMergeMode = .overwrite, fieldlist: [String] = [], finished: XCTestExpectation) throws -> SyncState {
@@ -2172,5 +2176,612 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         XCTAssertEqual(status(after), "PENDING")
         XCTAssertEqual(after["attempts"] as? Int, 0)
         XCTAssertNil(after["lastError"])
+    }
+}
+
+/// Network-free tests of the coalescing of consecutive updates: `updateLocal` merges into the last entry of the queue when it is a
+/// pending update of the same record, and the replay registers updates as in flight so that no merge lands in an entry that is sent.
+class QueueCoalescingTests: QueueStoreTestCase {
+    override class var storeName: String { return "QueueCoalescingTests" }
+
+    private var originalUser: UserAccount?
+    private let older = "2024-01-01T00:00:00.000+0000"
+    private let newer = "2024-02-01T00:00:00.000+0000"
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        SyncQueue.mergesUpdates = true
+        // The request objects of the batches need a REST client, which only exists for a logged in user; nothing is sent
+        originalUser = UserAccountManager.shared.currentUserAccount
+        let credentials = try XCTUnwrap(OAuthCredentials(identifier: "queue-coalescing-tests", clientId: "fakeClientId", encrypted: true))
+        credentials.setValue("queueCoalescingTestsUser", forKey: "userId")
+        credentials.setValue("queueCoalescingTestsOrg", forKey: "organizationId")
+        let user = UserAccount(credentials: credentials)
+        user.setValue(UserAccount.LoginState.loggedIn.rawValue, forKey: "loginState")
+        UserAccountManager.shared.currentUserAccount = user
+    }
+
+    override func tearDown() {
+        QueueSyncUpTask.beforeCreateRegistered = nil
+        QueueSyncUpTask.beforeUpdateRegistered = nil
+        QueueSyncUpTask.beforeBatchDispatch = nil
+        UserAccountManager.shared.currentUserAccount = originalUser
+        super.tearDown()
+    }
+
+    // MARK: helpers
+
+    private func seedAccount(_ id: String, modified: String? = nil) throws {
+        var fields: [String: Any] = ["Name": "a"]
+        if let modified = modified { fields["LastModifiedDate"] = modified }
+        try seedServerRecord(Self.accounts, id: id, type: "Account", fields: fields)
+    }
+
+    private func edit(_ id: String, _ changes: [String: Any], soup: String? = nil) throws {
+        try syncManager.updateLocal(soupName: soup ?? Self.accounts, id: id, changes: changes)
+    }
+
+    private func entryChanges(_ entry: [String: Any]) -> NSDictionary {
+        return (entry["changes"] as? NSDictionary) ?? [:]
+    }
+
+    @discardableResult
+    private func createAccount(_ name: String) throws -> String {
+        let saved = try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": name])
+        return try XCTUnwrap(saved["Id"] as? String)
+    }
+
+    private func entryId(_ entry: [String: Any]) throws -> NSNumber {
+        return try XCTUnwrap(entry[SmartStore.soupEntryId] as? NSNumber)
+    }
+
+    private func rewriteLastEntry(_ change: (inout [String: Any]) -> Void) throws {
+        var row = try XCTUnwrap(try queueEntries().last)
+        change(&row)
+        _ = store.upsert(entries: [row], forSoupNamed: SyncQueue.soupName)
+    }
+
+    private var inFlightIds: Set<NSNumber> { return QueueInFlightEntries.entryIds(store: ObjectIdentifier(store)) }
+
+    private func patches() -> [RecordingQueueTarget.Call] {
+        return RecordingQueueTarget.calls.filter { $0.method == "PATCH" }
+    }
+
+    private func startQueueSync(mergeMode: SyncMergeMode = .overwrite, fieldlist: [String] = [], finished: XCTestExpectation) throws -> SyncState {
+        let options = SyncOptions.newSyncOptions(forSyncUp: fieldlist, mergeMode: mergeMode)
+        var done = false
+        return try XCTUnwrap(try syncManager.syncUp(target: RecordingQueueTarget(), options: options, soupName: SyncQueue.soupName, syncName: nil) { sync in
+            if (sync.status == .done || sync.status == .failed || sync.status == .stopped) && !done {
+                done = true
+                finished.fulfill()
+            }
+        })
+    }
+
+    private func runWithFieldlist(_ fieldlist: [String], mergeMode: SyncMergeMode = .overwrite) throws -> SyncState {
+        let finished = expectation(description: "finished")
+        let started = try startQueueSync(mergeMode: mergeMode, fieldlist: fieldlist, finished: finished)
+        wait(for: [finished], timeout: 30)
+        return try XCTUnwrap(syncManager.syncStatus(forId: NSNumber(value: started.syncId)))
+    }
+
+    // MARK: 1 - 12 the merge
+
+    func test_givenTwoUpdatesOfOneRecord_whenWritten_thenOneEntryWithUnionOfChangesAndSequenceOfTheFirst() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1", "Phone": "p"])
+        let first = try XCTUnwrap(try queueEntries().first)
+
+        try edit("acc1", ["Name": "n2", "Fax": "f"])
+
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entryChanges(entries[0]), ["Name": "n2", "Phone": "p", "Fax": "f"])
+        XCTAssertEqual(entries[0]["sequence"] as? Int, first["sequence"] as? Int)
+        XCTAssertEqual(entries[0]["kind"] as? String, "UPDATE")
+        XCTAssertEqual(status(entries[0]), "PENDING")
+        let stored = try record(Self.accounts, "acc1")
+        XCTAssertEqual(stored?["Name"] as? String, "n2")
+        XCTAssertEqual(stored?["Phone"] as? String, "p")
+        XCTAssertEqual(flag(stored, kSyncTargetLocallyUpdated), true)
+    }
+
+    func test_givenThreeUpdatesInARow_whenWritten_thenOneEntry() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        try edit("acc1", ["Phone": "p"])
+        try edit("acc1", ["Fax": "f"])
+
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entryChanges(entries[0]), ["Name": "n1", "Phone": "p", "Fax": "f"])
+    }
+
+    func test_givenUpdatesOfTwoRecordsInTurn_whenWritten_thenThreeEntries() throws {
+        try seedAccount("acc1")
+        try seedAccount("acc2")
+        try edit("acc1", ["Name": "n1"])
+        try edit("acc2", ["Name": "n2"])
+        try edit("acc1", ["Name": "n3"])
+
+        XCTAssertEqual(try queueEntries().map { $0["recordId"] as? String }, ["acc1", "acc2", "acc1"])
+    }
+
+    func test_givenACreateBetweenTwoUpdatesOfARecord_whenWritten_thenThreeEntries() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        try createAccount("new")
+        try edit("acc1", ["Name": "n2"])
+
+        XCTAssertEqual(try queueEntries().map { $0["kind"] as? String }, ["UPDATE", "CREATE", "UPDATE"])
+    }
+
+    func test_givenSameIdInTwoSoups_whenUpdatedInTurn_thenNotMerged() throws {
+        try seedAccount("same")
+        try seedServerRecord(Self.contacts, id: "same", type: "Contact", fields: ["LastName": "l"])
+        try edit("same", ["Name": "n1"])
+        try edit("same", ["LastName": "l2"], soup: Self.contacts)
+
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { $0["soupName"] as? String }, [Self.accounts, Self.contacts])
+    }
+
+    func test_givenPreviousUpdateParked_whenUpdatedAgain_thenAppended() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        try rewriteLastEntry { $0["status"] = "PARKED" }
+
+        try edit("acc1", ["Name": "n2"])
+
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { status($0) }, ["PARKED", "PENDING"])
+        XCTAssertEqual(entryChanges(entries[0]), ["Name": "n1"])
+        XCTAssertEqual(entryChanges(entries[1]), ["Name": "n2"])
+    }
+
+    func test_givenPreviousUpdateInFlight_whenUpdatedAgain_thenAppended() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        let id = try entryId(try XCTUnwrap(try queueEntries().first))
+        QueueInFlightEntries.register(id, store: ObjectIdentifier(store))
+        defer { QueueInFlightEntries.unregister(id, store: ObjectIdentifier(store)) }
+
+        try edit("acc1", ["Name": "n2"])
+
+        XCTAssertEqual(try queueEntries().count, 2)
+    }
+
+    func test_givenPreviousUpdateRetriedWithoutConflictCheck_whenUpdatedAgain_thenAppended() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        try rewriteLastEntry { $0["skipConflictCheck"] = true }
+
+        try edit("acc1", ["Name": "n2"])
+
+        XCTAssertEqual(try queueEntries().count, 2)
+    }
+
+    func test_givenPreviousEntryIsTheCreateOfTheRecord_whenUpdated_thenUpdateAppended() throws {
+        let local = try createAccount("new")
+        try edit(local, ["Phone": "p"])
+
+        XCTAssertEqual(try queueEntries().map { $0["kind"] as? String }, ["CREATE", "UPDATE"])
+    }
+
+    func test_givenPreviousEntryIsDeleteOfAnotherRecord_whenUpdated_thenAppended() throws {
+        try seedAccount("acc1")
+        try seedAccount("acc2")
+        try syncManager.deleteLocal(soupName: Self.accounts, id: "acc2")
+        try edit("acc1", ["Name": "n1"])
+
+        XCTAssertEqual(try queueEntries().map { $0["kind"] as? String }, ["DELETE", "UPDATE"])
+    }
+
+    func test_givenNullInSecondUpdate_whenWritten_thenMergedChangesHoldNull() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1", "Phone": "p"])
+        try edit("acc1", ["Name": NSNull()])
+
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entryChanges(entries[0]), ["Name": NSNull(), "Phone": "p"])
+    }
+
+    func test_givenImpreciseDecimalOverriddenByPreciseValue_whenMerged_thenMarkerRemoved() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Ext": NSDecimalNumber(string: "1.0000000000000001")])
+        XCTAssertEqual(try queueEntries()[0]["impreciseFields"] as? [String], ["Ext"])
+
+        try edit("acc1", ["Ext": NSDecimalNumber(string: "2")])
+
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertNil(entries[0]["impreciseFields"])
+    }
+
+    func test_givenPreciseValueOverriddenByImpreciseDecimal_whenMerged_thenMarkerAdded() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Ext": NSDecimalNumber(string: "2")])
+        XCTAssertNil(try queueEntries()[0]["impreciseFields"])
+
+        try edit("acc1", ["Ext": NSDecimalNumber(string: "1.0000000000000001")])
+
+        XCTAssertEqual(try queueEntries()[0]["impreciseFields"] as? [String], ["Ext"])
+    }
+
+    func test_givenImpreciseFieldUntouchedBySecondUpdate_whenMerged_thenItsMarkerKept() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Ext": NSDecimalNumber(string: "1.0000000000000001")])
+        try edit("acc1", ["Other": NSDecimalNumber(string: "1.0000000000000002"), "Name": "n"])
+
+        XCTAssertEqual(try queueEntries()[0]["impreciseFields"] as? [String], ["Ext", "Other"])
+    }
+
+    // MARK: 13 - 15 interplay with deletes and failed entries
+
+    func test_givenUnsentRecordWithMergedUpdate_whenDeleted_thenCreateUpdateAndRowGoneAndNothingQueued() throws {
+        let local = try createAccount("new")
+        try edit(local, ["Phone": "p"])
+        try edit(local, ["Fax": "f"])
+        XCTAssertEqual(try queueEntries().map { $0["kind"] as? String }, ["CREATE", "UPDATE"])
+
+        try syncManager.deleteLocal(soupName: Self.accounts, id: local)
+
+        XCTAssertTrue(try queueEntries().isEmpty)
+        XCTAssertNil(try record(Self.accounts, local))
+    }
+
+    func test_givenMergedUpdateOfServerRecord_whenDeleted_thenUpdateAndDeleteEntries() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        try edit("acc1", ["Phone": "p"])
+
+        try syncManager.deleteLocal(soupName: Self.accounts, id: "acc1")
+
+        XCTAssertEqual(try queueEntries().map { $0["kind"] as? String }, ["UPDATE", "DELETE"])
+    }
+
+    func test_givenTargetEntryWithAttemptsAndLastError_whenMerged_thenBothKept() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        try rewriteLastEntry { $0["attempts"] = 2; $0["lastError"] = ["error": "transport"] }
+
+        try edit("acc1", ["Phone": "p"])
+
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries[0]["attempts"] as? Int, 2)
+        XCTAssertNotNil(entries[0]["lastError"])
+        XCTAssertEqual(entryChanges(entries[0]), ["Name": "n1", "Phone": "p"])
+    }
+
+    // MARK: 16 replay of a merged entry
+
+    func test_givenMergedEntry_whenReplayed_thenOnePatchWithMergedFieldsAndRecordClean() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        try edit("acc1", ["Phone": "p"])
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(patches().count, 1)
+        XCTAssertEqual(patches().first?.fields, ["Name": "n1", "Phone": "p"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+        XCTAssertEqual(flag(try record(Self.accounts, "acc1"), kSyncTargetLocal), false)
+    }
+
+    // MARK: 17, 25 races between the read and the registration
+
+    func test_givenMergeBetweenReadAndRegistration_whenReplayed_thenReReadSendsMergedChanges() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        var registrations = 0
+        QueueSyncUpTask.beforeUpdateRegistered = { [self] _ in
+            registrations += 1
+            if registrations == 1 { try? edit("acc1", ["Phone": "p"]) }
+        }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(registrations, 2, "the replay started again at the entry")
+        XCTAssertEqual(patches().count, 1)
+        XCTAssertEqual(patches().first?.fields, ["Name": "n1", "Phone": "p"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+        XCTAssertTrue(inFlightIds.isEmpty)
+    }
+
+    func test_givenMergeThatOnlyChangesImpreciseFields_whenReplayed_thenReReadDetectsIt() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Ext": NSDecimalNumber(string: "1.0000000000000001")])
+        var registrations = 0
+        QueueSyncUpTask.beforeUpdateRegistered = { [self] _ in
+            registrations += 1
+            // The persisted value is 1: the merged changes are equal to the built ones, only the marker goes
+            if registrations == 1 { try? edit("acc1", ["Ext": NSDecimalNumber(string: "1")]) }
+        }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(registrations, 2)
+        XCTAssertEqual(patches().count, 1)
+    }
+
+    // MARK: 18, 26 edits while the update is in flight
+
+    func test_givenEditWhileUpdateInFlight_whenRequestSucceeds_thenNewEntryStaysPendingAndNextRunSendsItOnce() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        var edited = false
+        RecordingQueueTarget.onCall = { [self] call in
+            if call.method == "PATCH", !edited {
+                edited = true
+                try? edit("acc1", ["Phone": "p"])
+            }
+        }
+
+        let first = try runQueueSync()
+
+        XCTAssertEqual(first.status, .done)
+        let remaining = try queueEntries()
+        XCTAssertEqual(remaining.count, 1)
+        XCTAssertEqual(status(remaining[0]), "PENDING")
+        XCTAssertEqual(entryChanges(remaining[0]), ["Phone": "p"])
+        XCTAssertEqual(flag(try record(Self.accounts, "acc1"), kSyncTargetLocallyUpdated), true)
+
+        let second = try runQueueSync()
+
+        XCTAssertEqual(second.status, .done)
+        XCTAssertEqual(patches().map { $0.fields }, [["Name": "n1"], ["Phone": "p"]])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenTwoEditsWhileUpdateInFlight_whenWritten_thenTheyMergeIntoOneEntry() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        var edited = false
+        RecordingQueueTarget.onCall = { [self] call in
+            if call.method == "PATCH", !edited {
+                edited = true
+                try? edit("acc1", ["Phone": "p"])
+                try? edit("acc1", ["Fax": "f"])
+            }
+        }
+
+        try runQueueSync()
+
+        let remaining = try queueEntries()
+        XCTAssertEqual(remaining.count, 1)
+        XCTAssertEqual(entryChanges(remaining[0]), ["Phone": "p", "Fax": "f"])
+    }
+
+    // MARK: 19 validation
+
+    func test_givenInvalidChanges_whenUpdated_thenThrownAndNothingMergedOrWritten() throws {
+        try seedAccount("acc1")
+        try seedAccount("acc2")
+        try edit("acc1", ["Name": "n1"])
+        let before = try queueEntries()
+
+        XCTAssertThrowsError(try edit("acc1", [:]))
+        XCTAssertThrowsError(try edit("acc1", ["Id": "x"]))
+        XCTAssertThrowsError(try edit("acc1", ["LastModifiedDate": "2024"]))
+        XCTAssertEqual(try queueEntries().count, before.count)
+        XCTAssertEqual(entryChanges(try queueEntries()[0]), ["Name": "n1"])
+
+        try syncManager.deleteLocal(soupName: Self.accounts, id: "acc2")
+        XCTAssertThrowsError(try edit("acc2", ["Name": "again"]))
+        XCTAssertEqual(try queueEntries().map { $0["kind"] as? String }, ["UPDATE", "DELETE"])
+    }
+
+    // MARK: 20 the registrations are released
+
+    func test_givenUpdateSucceedsFailsOrIsRejected_whenReplayed_thenRegistryEmptyAfterwards() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        try runQueueSync()
+        XCTAssertTrue(inFlightIds.isEmpty, "success")
+
+        try edit("acc1", ["Name": "n2"])
+        RecordingQueueTarget.responder = { [self] _ in .failure(restError(400)) }
+        try runQueueSync()
+        XCTAssertTrue(inFlightIds.isEmpty, "permanent failure")
+
+        try rewriteLastEntry { $0["status"] = "PENDING" }
+        RecordingQueueTarget.responder = { [self] _ in .failure(restError(503)) }
+        let failed = try runQueueSync()
+        XCTAssertEqual(failed.status, .failed)
+        XCTAssertTrue(inFlightIds.isEmpty, "transport failure")
+    }
+
+    func test_givenEntryRemovedBeforeItIsRegistered_whenReplayed_thenNothingSentAndRegistryEmpty() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        QueueSyncUpTask.beforeUpdateRegistered = { [self] _ in
+            if let row = try? queueEntries().first, let id = row[SmartStore.soupEntryId] as? NSNumber {
+                try? store.remove(entryIds: [id], forSoupNamed: SyncQueue.soupName)
+            }
+        }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertTrue(patches().isEmpty)
+        XCTAssertTrue(inFlightIds.isEmpty)
+    }
+
+    // MARK: 23, 24 the 404 recovery under overwrite
+
+    func test_given404UnderOverwrite_whenMergedEntryHasFieldOutsideTheFieldlist_thenParkedAndNotRecreated() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        try edit("acc1", ["Phone": "p"])
+        RecordingQueueTarget.responder = { [self] call in call.method == "PATCH" ? .failure(notFound("ENTITY_IS_DELETED")) : .success(nil) }
+
+        let sync = try runWithFieldlist(["Name"])
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertTrue(RecordingQueueTarget.calls.filter { $0.method == "RECREATE" }.isEmpty)
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED"])
+        XCTAssertTrue(inFlightIds.isEmpty)
+    }
+
+    func test_given404UnderOverwrite_whenEveryChangeIsInTheFieldlist_thenRecreatedAndEntryRemoved() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        try edit("acc1", ["Phone": "p"])
+        RecordingQueueTarget.responder = { [self] call in call.method == "PATCH" ? .failure(notFound("ENTITY_IS_DELETED")) : .success(nil) }
+
+        let sync = try runWithFieldlist(["Name", "Phone"])
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.filter { $0.method == "RECREATE" }.count, 1)
+        XCTAssertTrue(try queueEntries().isEmpty)
+        XCTAssertTrue(inFlightIds.isEmpty)
+    }
+
+    func test_givenEditWhileRecreateInFlight_whenWritten_thenAppendedRemappedAndSentOnceByNextRun() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        var edited = false
+        var heldDuringRecreate = false
+        RecordingQueueTarget.responder = { [self] call in call.method == "PATCH" && call.objectId == "acc1" ? .failure(notFound("ENTITY_IS_DELETED")) : .success(nil) }
+        RecordingQueueTarget.onCall = { [self] call in
+            if call.method == "RECREATE", !edited {
+                edited = true
+                heldDuringRecreate = !inFlightIds.isEmpty
+                try? edit("acc1", ["Phone": "p"])
+            }
+        }
+
+        let first = try runWithFieldlist(["Name", "Phone"])
+
+        XCTAssertEqual(first.status, .done)
+        XCTAssertTrue(heldDuringRecreate, "the registration is held through the re-create")
+        let remaining = try queueEntries()
+        XCTAssertEqual(remaining.count, 1, "the edit was appended, not merged into the entry being recovered")
+        XCTAssertEqual(entryChanges(remaining[0]), ["Phone": "p"])
+        let newId = try XCTUnwrap(remaining[0]["recordId"] as? String)
+        XCTAssertNotEqual(newId, "acc1")
+        XCTAssertTrue(inFlightIds.isEmpty)
+
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+        let second = try runWithFieldlist(["Name", "Phone"])
+
+        XCTAssertEqual(second.status, .done)
+        XCTAssertEqual(patches().filter { $0.objectId == newId && $0.fields == ["Phone": "p"] }.count, 1)
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    // MARK: 27, 29 the conflict lookup is held while an edit is merged
+
+    private func parkedNeighbourAndPendingUpdate() throws {
+        try seedAccount("acc2", modified: older)
+        try seedAccount("acc1", modified: older)
+        try edit("acc2", ["Name": "p"])
+        try rewriteLastEntry { $0["status"] = "PARKED" }
+        try edit("acc1", ["Name": "n1"])
+    }
+
+    func test_givenMergeWhileConflictLookupIsOut_whenItAddsAReferenceToAParkedRecord_thenEligibilityIsCheckedAgainAndNothingSent() throws {
+        try parkedNeighbourAndPendingUpdate()
+        var merged = false
+        RecordingQueueTarget.retrieveResponder = { [self] _ in
+            if !merged {
+                merged = true
+                try? edit("acc1", ["ParentId": "acc2"])
+            }
+            return .success(["LastModifiedDate": older])
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertTrue(patches().isEmpty, "the entry was not sent on the strength of the earlier checks")
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"])
+    }
+
+    func test_givenMergeWhileConflictLookupIsOut_whenTheLookupAnswersAConflict_thenOutcomeNotAppliedAndEntryCheckedAgain() throws {
+        try seedAccount("acc1", modified: older)
+        try edit("acc1", ["Name": "n1"])
+        var lookups = 0
+        RecordingQueueTarget.retrieveResponder = { [self] _ in
+            lookups += 1
+            if lookups == 1 {
+                try? edit("acc1", ["Phone": "p"])
+                return .success(["LastModifiedDate": newer])
+            }
+            return .success(["LastModifiedDate": older])
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(lookups, 2, "the verdict for the older version was dropped, the lookup repeated")
+        XCTAssertEqual(patches().first?.fields, ["Name": "n1", "Phone": "p"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenMergeWhileConflictLookupIsOut_whenTheLookupAnswersAnError_thenOutcomeNotAppliedAndEntryCheckedAgain() throws {
+        try seedAccount("acc1", modified: older)
+        try edit("acc1", ["Name": "n1"])
+        var lookups = 0
+        RecordingQueueTarget.retrieveResponder = { [self] _ in
+            lookups += 1
+            if lookups == 1 {
+                try? edit("acc1", ["Phone": "p"])
+                return .failure(restError(400))
+            }
+            return .success(["LastModifiedDate": older])
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(lookups, 2)
+        XCTAssertEqual(patches().first?.fields, ["Name": "n1", "Phone": "p"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    // MARK: 28 atomicity
+
+    func test_givenFailureWhileUpdatingTheQueueEntry_whenUpdated_thenRecordAndEntryIntact() throws {
+        try seedAccount("acc1")
+        try edit("acc1", ["Name": "n1"])
+        SyncQueue.afterMergeWrite = { throw NSError(domain: "test", code: 1) }
+
+        XCTAssertThrowsError(try edit("acc1", ["Name": "n2", "Phone": "p"]))
+
+        SyncQueue.afterMergeWrite = nil
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entryChanges(entries[0]), ["Name": "n1"])
+        let stored = try record(Self.accounts, "acc1")
+        XCTAssertEqual(stored?["Name"] as? String, "n1")
+        XCTAssertNil(stored?["Phone"])
+    }
+
+    // MARK: 21 batched replay
+
+    func test_givenMergedEntries_whenReplayedInBatch_thenOneMemberPerRecord() throws {
+        RecordingQueueTarget.defaultBatchSize = QueueSyncUpTarget.compositeLimit
+        for id in ["acc1", "acc2", "acc3"] {
+            try seedAccount(id)
+            try edit(id, ["Name": "n_\(id)"])
+            try edit(id, ["Phone": "p_\(id)"])
+        }
+        var registered = Set<NSNumber>()
+        RecordingQueueTarget.onComposite = { [self] _ in registered = inFlightIds }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.composites.count, 1)
+        XCTAssertEqual(RecordingQueueTarget.composites[0].map { $0.fields }, [["Name": "n_acc1", "Phone": "p_acc1"], ["Name": "n_acc2", "Phone": "p_acc2"], ["Name": "n_acc3", "Phone": "p_acc3"]])
+        XCTAssertEqual(registered.count, 3, "batch members are registered as in flight")
+        XCTAssertTrue(inFlightIds.isEmpty)
+        XCTAssertTrue(try queueEntries().isEmpty)
     }
 }

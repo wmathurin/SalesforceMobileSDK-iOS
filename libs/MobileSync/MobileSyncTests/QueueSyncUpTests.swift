@@ -271,6 +271,8 @@ class QueueSyncUpTests: XCTestCase {
     override func setUpWithError() throws {
         SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: nil)
         RecordingQueueTarget.reset()
+        // These tests build queues with several entries for one record: updates are not merged
+        SyncQueue.mergesUpdates = false
         // a previous run that crashed leaves its store behind
         SmartStore.removeSharedGlobal(withName: QueueSyncUpTests.storeName)
         store = try XCTUnwrap(SmartStore.sharedGlobal(withName: QueueSyncUpTests.storeName))
@@ -282,6 +284,7 @@ class QueueSyncUpTests: XCTestCase {
     override func tearDown() {
         SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: nil)
         QueueSyncUpTask.queuePageSize = 1000
+        SyncQueue.mergesUpdates = true
         SyncManager.removeSharedInstance(store: store)
         SmartStore.removeSharedGlobal(withName: QueueSyncUpTests.storeName)
         RecordingQueueTarget.reset()
@@ -4842,7 +4845,7 @@ class QueueSyncUpTests: XCTestCase {
 
     // MARK: deleteLocal while the CREATE request is in flight
 
-    private var inFlightIds: Set<NSNumber> { return QueueInFlightCreates.entryIds(store: ObjectIdentifier(syncManager.store)) }
+    private var inFlightIds: Set<NSNumber> { return QueueInFlightEntries.entryIds(store: ObjectIdentifier(syncManager.store)) }
 
     func test_givenCreateInFlight_whenDeleteLocalThenCreateSucceeds_thenDeleteQueuedRemappedAndReplayed() throws {
         let localId = try createAccount("acme")
@@ -4906,8 +4909,8 @@ class QueueSyncUpTests: XCTestCase {
         let grandchild = try createContact("grandchild", parent: contactParent(child))
         let childEntry = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == child }?["sequence"] as? Int)
         // the registry as the replay leaves it while the request of the child is in flight
-        QueueInFlightCreates.register(NSNumber(value: childEntry), store: ObjectIdentifier(syncManager.store))
-        defer { QueueInFlightCreates.unregister(NSNumber(value: childEntry), store: ObjectIdentifier(syncManager.store)) }
+        QueueInFlightEntries.register(NSNumber(value: childEntry), store: ObjectIdentifier(syncManager.store))
+        defer { QueueInFlightEntries.unregister(NSNumber(value: childEntry), store: ObjectIdentifier(syncManager.store)) }
 
         let returned = try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: account)
 

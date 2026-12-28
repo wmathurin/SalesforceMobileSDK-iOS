@@ -526,6 +526,9 @@ class LocalWriteTests: XCTestCase {
 
     func test_givenMoreThanTenWrites_whenQueriedBySequence_thenSequencesAreNumericallyOrdered() throws {
         let id = try XCTUnwrap(try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: account("A"))["Id"] as? String)
+        // Consecutive updates of one record are merged: not here, the test is about the order of more than ten entries
+        SyncQueue.mergesUpdates = false
+        defer { SyncQueue.mergesUpdates = true }
         for i in 2...12 {
             try syncManager.updateLocal(soupName: LocalWriteTests.accounts, id: id, changes: ["Name": "A\(i)"])
         }
