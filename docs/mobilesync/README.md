@@ -752,6 +752,14 @@ target.maxBatchSize = 10             // JSON "maxBatchSize": default 25, clamped
 - Before a batch is sent every member is read again: a removed one is dropped, a changed or parked one abandons the batch (nothing is sent, the replay resumes at its first entry, with fresh conflict checks).
 - A `QueueSyncUpTarget` subclass that overrides `createOnServer`, `updateOnServer` or `deleteOnServer` is not called for batched entries: set `maxBatchSize` to `1`.
 
+### Coalescing
+
+`updateLocal` merges an edit into the last entry of the whole queue instead of appending when that entry is a `PENDING` `UPDATE` of the same record (same soup and id), without `skipConflictCheck`, of the same `sobjectType`, and not in flight. The merge happens in the transaction that saves the record. The entry keeps its `sequence`, `status`, `attempts`, `lastError` and `parentRef`; its `changes` are the old ones overlaid by the new ones (`NSNull` is a value), and its imprecise-field markers follow the merged values. Anything else is appended as before: a `CREATE` followed by an `UPDATE`, an `UPDATE` followed by a `DELETE`, an entry with another entry between, a parked last entry. `deleteLocal` is unchanged.
+
+- The replay registers every `CREATE` and `UPDATE` it sends (per entry, single requests and batch members) as in flight, then reads the entry again: if its `changes`, imprecise markers or status differ from the version that passed the checks, nothing is sent and the replay restarts at that entry. A conflict-check answer obtained for an older version is not applied either.
+- An edit made while an entry is in flight is appended; it stays `PENDING` after the run and the next sync up sends it.
+- Under `OVERWRITE`, the re-create after a 404 on update only happens if the body carries every field of the entry's `changes` (the fieldlist can drop some); otherwise the entry is parked. The registration is held until the re-create completed.
+
 ### Error policy and parked entries
 
 Three options on `QueueSyncUpTarget` (the third, `maxBatchSize`, is described under [Batched replay](#batched-replay)). They are properties of the target, persisted in its JSON, so `reSync` and named syncs keep them. Missing keys mean the defaults.
