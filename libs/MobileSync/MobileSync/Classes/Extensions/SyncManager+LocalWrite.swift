@@ -284,6 +284,11 @@ extension SyncManager {
             record[kSyncTargetLocal] = true
             record[kSyncTargetLocallyUpdated] = true
             let saved = try Self.save(transaction, soupName, record)
+            // Merged into the entry that is last in the queue when that is a pending update of this record that is not in flight
+            if try SyncQueue.mergeUpdate(into: transaction, soupName: soupName, recordId: id, sobjectType: sobjectType, changes: changes,
+                                         inFlight: QueueInFlightEntries.entryIds(store: ObjectIdentifier(store))) {
+                return saved
+            }
             try Self.appendEntry(transaction, soupName: soupName, recordId: id, sobjectType: sobjectType, kind: .update, changes: changes)
             return saved
         }
@@ -329,7 +334,7 @@ extension SyncManager {
                 throw LocalWriteError.recordAlreadyDeleted.error("The record \(id) in \(soupName) is already deleted")
             }
             let sobjectType = try Self.requiredSobjectType(of: record, id: id, soupName: soupName)
-            if try Self.cascadeDelete(transaction, soupName: soupName, id: id, idSoups: idSoups, inFlight: QueueInFlightCreates.entryIds(store: ObjectIdentifier(store))) {
+            if try Self.cascadeDelete(transaction, soupName: soupName, id: id, idSoups: idSoups, inFlight: QueueInFlightEntries.entryIds(store: ObjectIdentifier(store))) {
                 return record
             }
             record[kSyncTargetLocal] = true

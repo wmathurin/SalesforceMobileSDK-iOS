@@ -499,12 +499,61 @@ public final class SyncQueue: NSObject {
         }
         if let changes = changes {
             entry[changesField] = changes
-            let imprecise = changes.filter { ($0.value as? NSDecimalNumber).map { !isExactAfterPersistence($0) } ?? false }.keys.sorted()
+            let imprecise = impreciseMarkers(of: changes)
             if !imprecise.isEmpty {
                 entry[impreciseFieldsField] = imprecise
             }
         }
         return entry
+    }
+
+    /// The fields of `changes` whose decimal value the soup does not keep exactly, sorted
+    static func impreciseMarkers(of changes: [String: Any]) -> [String] {
+        return changes.filter { ($0.value as? NSDecimalNumber).map { !isExactAfterPersistence($0) } ?? false }.keys.sorted()
+    }
+
+    /// Test seam: false makes `updateLocal` always append (tests of the replay that need two entries for one record). Always true in production.
+    static var mergesUpdates = true
+
+    /// Test hook: runs inside the transaction of `updateLocal`, after an entry was merged (a throwing hook rolls the write back).
+    static var afterMergeWrite: (() throws -> Void)?
+
+    /// The raw last entry of the whole queue (highest `sequence`, any soup, any status), nil if the queue is empty.
+    static func lastEntry(in transaction: SmartStore.Transaction) throws -> QueueEntry? {
+        let queue = soupName
+        let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)} ORDER BY {\(queue):\(sequenceField)} DESC"
+        guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: 1) else {
+            throw LocalWriteError.storeFailure.error("Could not build the queue query")
+        }
+        let rows = try transaction.query(using: querySpec, startingFromPageIndex: 0, whereArgs: nil)
+        return (rows.first as? [Any])?.first.flatMap { $0 as? [String: Any] }.flatMap { QueueEntry($0) }
+    }
+
+    /// Merges the `changes` of a new `UPDATE` into the last entry of the queue when that entry is a pending `UPDATE` of the same
+    /// record that is not in flight and was not retried without the conflict check. Returns whether it merged (otherwise nothing is written).
+    static func mergeUpdate(into transaction: SmartStore.Transaction, soupName entrySoup: String, recordId: String, sobjectType: String?,
+                            changes: [String: Any], inFlight: Set<NSNumber>) throws -> Bool {
+        guard mergesUpdates, let last = try lastEntry(in: transaction),
+              last.kind == .update, last.soupName == entrySoup, last.recordId == recordId,
+              last.status == Status.pending.rawValue, !last.skipConflictCheck, !inFlight.contains(last.entryId),
+              last.sobjectType == sobjectType else { return false }
+        var raw = last.raw
+        var merged = last.changes
+        for (field, value) in changes { merged[field] = value }
+        raw[changesField] = merged
+        // The markers of the fields that the new changes override go, the ones of the new changes come in; the others are kept
+        // (the stored value of an untouched field may be rounded already: it cannot be recomputed from `changes`)
+        let imprecise = Set(last.impreciseFields).subtracting(changes.keys).union(impreciseMarkers(of: changes)).sorted()
+        if imprecise.isEmpty {
+            raw[impreciseFieldsField] = nil
+        } else {
+            raw[impreciseFieldsField] = imprecise
+        }
+        guard try transaction.upsert(entries: [raw], forSoupNamed: soupName, withExternalIdPath: SmartStore.soupEntryId).count == 1 else {
+            throw LocalWriteError.storeFailure.error("The entry was not saved in \(soupName)")
+        }
+        try afterMergeWrite?()
+        return true
     }
 
     /// Whether the soup keeps this decimal exactly: an integral value that fits a long long, or a decimal that is the
@@ -518,12 +567,14 @@ public final class SyncQueue: NSObject {
     }
 }
 
-/// The `CREATE` entries whose request is in flight, per store, in memory only (nothing is persisted). The replay registers an entry
-/// right before it dispatches its `CREATE` and unregisters it after the completion has been written (success, failure or error).
+/// The `CREATE` and `UPDATE` entries whose request is in flight, per store, in memory only (nothing is persisted). The replay registers
+/// an entry right before it dispatches its request and unregisters it after the completion has been written (success, failure or error;
+/// for a 404 on an `UPDATE` under `OVERWRITE`, after the re-create). Keyed by entry id, not by record.
 /// `deleteLocal` reads it in its transaction: it does not remove an unsent record, or one of its descendants, whose `CREATE` is in
-/// flight, because the completion needs the entry to remap what was queued meanwhile. Not covered: a process that dies after the
+/// flight, because the completion needs the entry to remap what was queued meanwhile. `updateLocal` reads it too: it never merges
+/// into an entry that is in flight. Not covered: a process that dies after the
 /// request was sent and before the answer was handled (the registry is lost, and so is the request outcome).
-enum QueueInFlightCreates {
+enum QueueInFlightEntries {
     private static let lock = NSLock()
     private static var entries: [ObjectIdentifier: Set<NSNumber>] = [:]
 

@@ -61,6 +61,8 @@ public class QueueSyncUpTask: SFSyncTask {
     static var onUnresolvedCreateLookupFailed: ((Error) -> Void)?
     /// Test hook: called in `send` for a CREATE, before it is registered as in flight.
     static var beforeCreateRegistered: ((QueueEntry) -> Void)?
+    /// Test hook: called in `send` (and the batch dispatch) for an UPDATE, before it is registered as in flight.
+    static var beforeUpdateRegistered: ((QueueEntry) -> Void)?
     /// Test hook: an error to throw from the read that follows the registration of a CREATE.
     static var createRereadFault: (() -> Error?)?
     /// Test seam: called when a batch is about to be dispatched (after its lookups)
@@ -167,7 +169,7 @@ public class QueueSyncUpTask: SFSyncTask {
         }
     }
 
-    /// The CREATE entries that this task registered as in flight (see `QueueInFlightCreates`) and has not unregistered yet
+    /// The CREATE and UPDATE entries that this task registered as in flight (see `QueueInFlightEntries`) and has not unregistered yet
     private let registeredLock = NSLock()
     private var registeredCreates = Set<NSNumber>()
 
@@ -175,7 +177,7 @@ public class QueueSyncUpTask: SFSyncTask {
         registeredLock.lock()
         registeredCreates.insert(entryId)
         registeredLock.unlock()
-        QueueInFlightCreates.register(entryId, store: ObjectIdentifier(store))
+        QueueInFlightEntries.register(entryId, store: ObjectIdentifier(store))
     }
 
     /// Only what this task registered: a late callback of a finished replay cannot clear the registration of the next one.
@@ -183,7 +185,7 @@ public class QueueSyncUpTask: SFSyncTask {
         registeredLock.lock()
         let owned = registeredCreates.remove(entryId) != nil
         registeredLock.unlock()
-        if owned { QueueInFlightCreates.unregister(entryId, store: ObjectIdentifier(store)) }
+        if owned { QueueInFlightEntries.unregister(entryId, store: ObjectIdentifier(store)) }
     }
 
     private func unregisterAllCreates() {
@@ -191,7 +193,7 @@ public class QueueSyncUpTask: SFSyncTask {
         let ids = registeredCreates
         registeredCreates = []
         registeredLock.unlock()
-        for id in ids { QueueInFlightCreates.unregister(id, store: ObjectIdentifier(store)) }
+        for id in ids { QueueInFlightEntries.unregister(id, store: ObjectIdentifier(store)) }
     }
 
     private let replayLock = NSLock()
@@ -798,7 +800,7 @@ public class QueueSyncUpTask: SFSyncTask {
 
     private func sameEntry(_ a: QueueEntry, _ b: QueueEntry) -> Bool {
         return a.status == SyncQueue.Status.pending.rawValue && a.kind == b.kind && a.recordId == b.recordId && a.parentRef == b.parentRef
-            && NSDictionary(dictionary: a.changes).isEqual(to: b.changes)
+            && a.impreciseFields == b.impreciseFields && NSDictionary(dictionary: a.changes).isEqual(to: b.changes)
     }
 
     /// Sends `members` in one Composite request. Nothing is sent when the queue changed since the batch was built.
@@ -822,11 +824,15 @@ public class QueueSyncUpTask: SFSyncTask {
             }
             return send(only.entry, next: batch.end)
         }
-        // The CREATEs are registered as in flight, then every member is read again: a `deleteLocal` that committed before the registration
+        // The CREATEs and UPDATEs are registered as in flight, then every member is read again: a `deleteLocal` that committed before the registration
         // removed its entry (it is dropped), one that starts after it sees the registration
-        let creates = members.filter { $0.entry.kind == .create }
+        let creates = members.filter { $0.entry.kind == .create || $0.entry.kind == .update }
         for member in creates {
-            QueueSyncUpTask.beforeCreateRegistered?(member.entry)
+            if member.entry.kind == .create {
+                QueueSyncUpTask.beforeCreateRegistered?(member.entry)
+            } else {
+                QueueSyncUpTask.beforeUpdateRegistered?(member.entry)
+            }
             registerCreate(member.entry.entryId)
         }
         let unregisterCreates = { [self] in for member in creates { unregisterCreate(member.entry.entryId) } }
@@ -957,10 +963,16 @@ public class QueueSyncUpTask: SFSyncTask {
         let local = RecordModDate(timestamp: timestamp, isDeleted: entry.kind == .delete)
         // The entry may have been removed (an overwriting sync down) or parked while the request was in flight: nothing is sent or
         // written for it then. Returns the current entry, or nil after going on (or failing).
+        // An entry that changed meanwhile (an edit was merged into it) is not judged by an answer obtained for the older version: the
+        // replay starts again at it, and it goes through the eligibility checks again.
         let revalidate: () -> QueueEntry? = { [self] in
             if shouldStop() { return nil }
             do {
-                if let current = try load(entryId: entry.entryId)?.entry { return current }
+                if let current = try load(entryId: entry.entryId)?.entry {
+                    if sameEntry(current, entry) { return entry }
+                    replay(from: restartIndex(of: entry, next: next))
+                    return nil
+                }
             } catch {
                 failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
                 return nil
@@ -1004,6 +1016,11 @@ public class QueueSyncUpTask: SFSyncTask {
         })
     }
 
+    /// Where the replay starts again for an entry that changed since it was read (its position in the run's list)
+    private func restartIndex(of entry: QueueEntry, next: Int) -> Int {
+        return entryIds.firstIndex(of: entry.entryId) ?? next - 1
+    }
+
     private func send(_ entry: QueueEntry, next: Int) {
         guard let target = queueTarget else { return }
         // A CREATE is registered as in flight before it is dispatched, and read again after that: a `deleteLocal` that committed before the
@@ -1031,7 +1048,30 @@ public class QueueSyncUpTask: SFSyncTask {
                 return replay(from: next)
             }
         }
-        let finished = { [self] in if isCreate { unregisterCreate(entry.entryId) } }
+        // An UPDATE is registered the same way (a merge of `updateLocal` never lands in an entry that is in flight) and compared with the
+        // version that passed the eligibility checks: an edit that was merged since changed what has to be sent, and the replay starts again
+        // at the entry. The registration is held until the entry is handled (after the re-create of a 404 under overwrite).
+        let isUpdate = entry.kind == .update
+        if isUpdate {
+            QueueSyncUpTask.beforeUpdateRegistered?(entry)
+            registerCreate(entry.entryId)
+            let stored: QueueEntry?
+            do {
+                stored = try load(entryId: entry.entryId)?.entry
+            } catch {
+                unregisterCreate(entry.entryId)
+                return failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
+            }
+            guard let stored else {
+                unregisterCreate(entry.entryId)
+                return replay(from: next)
+            }
+            if !sameEntry(stored, entry) {
+                unregisterCreate(entry.entryId)
+                return replay(from: restartIndex(of: entry, next: next))
+            }
+        }
+        let finished = { [self] in if isCreate || isUpdate { unregisterCreate(entry.entryId) } }
         target.sendRequest(syncManager, entry: entry, onComplete: { [self] response in
             serverWritten()
             let proceed = handle(complete(entry, response: response), entry: entry)
@@ -1051,7 +1091,7 @@ public class QueueSyncUpTask: SFSyncTask {
                     replay(from: next)
                 }
             case .recordGone:
-                recordGone(entry, error: error, next: next)
+                recordGone(entry, error: error, next: next, finished: finished)
             case .permanent:
                 let proceed = permanentFailure(entry, error: error)
                 finished()
@@ -1065,15 +1105,17 @@ public class QueueSyncUpTask: SFSyncTask {
     /// The server says the record of an update no longer exists. `LEAVE_IF_CHANGED`: the entry is parked. `OVERWRITE`:
     /// the record is re-created from the record soup (plain POST of the `fieldlist` fields of the sync), and the old id
     /// is replaced by the new one like a local id. Without a `fieldlist` the entry is parked.
-    private func recordGone(_ entry: QueueEntry, error: NSError, next: Int) {
+    private func recordGone(_ entry: QueueEntry, error: NSError, next: Int, finished: @escaping () -> Void = {}) {
+        // The registration of the entry is held until its handling is over: the re-create included
+        let replayNext = { [self] in finished(); replay(from: next) }
         guard queueSync.mergeMode == .overwrite else {
-            if permanentFailure(entry, error: error, forcePark: true) { replay(from: next) }
+            if permanentFailure(entry, error: error, forcePark: true) { replayNext() }
             return
         }
         let fieldlist = (queueSync.options.fieldlist as? [String]) ?? []
         guard !fieldlist.isEmpty else {
             let message = "404 on update: no fieldlist to re-create the record"
-            if permanentFailure(entry, error: QueueSyncUpTarget.recordError(message), forcePark: true) { replay(from: next) }
+            if permanentFailure(entry, error: QueueSyncUpTarget.recordError(message), forcePark: true) { replayNext() }
             return
         }
         guard let target = queueTarget, let type = entry.sobjectType else {
@@ -1114,7 +1156,9 @@ public class QueueSyncUpTask: SFSyncTask {
                     return SyncTarget.isLocalId(string) || queuedIds.contains(key) || blocks.ids.contains(key)
                         || (unresolvedDestination && QueueSyncUpTask.looksLikeServerId(string))
                 }
-                verdict = ownEntries.count == 1 && !hasKey && !unsafe ? .recreate(body) : .park
+                // Every change of the entry must be in the body: a merged entry holds several edits, and a field outside the fieldlist would be dropped
+                let carriesChanges = ownChanges.keys.allSatisfy { body[$0] != nil }
+                verdict = ownEntries.count == 1 && !hasKey && !unsafe && carriesChanges ? .recreate(body) : .park
             }
         } catch {
             // The record soup was removed while the update was in flight: the row is gone with it
@@ -1127,18 +1171,18 @@ public class QueueSyncUpTask: SFSyncTask {
         switch verdict {
         case .entryGone:
             // The entry was dropped while the update was in flight (by a sync down): nothing is written
-            replay(from: next)
+            replayNext()
         case .rowMissing:
             // The row disappeared while the update was in flight (deleted locally, or removed by a sync down): nothing to re-create from
             let missing = QueueSyncUpTarget.recordError("No record with \(idField) \(entry.recordId) in \(entry.soupName)")
-            if permanentFailure(entry, error: missing) { replay(from: next) }
+            if permanentFailure(entry, error: missing) { replayNext() }
         case .park:
             let reason = QueueSyncUpTarget.recordError("404 on update: not re-created, the record has other queue entries, has an external id, or references a queued or unsent record")
-            if permanentFailure(entry, error: reason, forcePark: true) { replay(from: next) }
+            if permanentFailure(entry, error: reason, forcePark: true) { replayNext() }
         case .recreate(let fields):
             // A stop requested while the update was in flight: nothing new is sent
             if shouldStop() { return }
-            sendRecreate(entry, target: target, type: type, fields: fields, next: next)
+            sendRecreate(entry, target: target, type: type, fields: fields, next: next, finished: finished)
         }
     }
 
@@ -1164,26 +1208,27 @@ public class QueueSyncUpTask: SFSyncTask {
         }
     }
 
-    private func sendRecreate(_ entry: QueueEntry, target: QueueSyncUpTarget, type: String, fields: [String: Any], next: Int) {
+    private func sendRecreate(_ entry: QueueEntry, target: QueueSyncUpTarget, type: String, fields: [String: Any], next: Int, finished: @escaping () -> Void) {
+        let replayNext = { [self] in finished(); replay(from: next) }
         target.recreateOnServer(type, fields: fields as NSDictionary, completionBlock: { [self] response in
             // A re-create under overwrite may give an external id to another record, like any write
             serverWritten()
             switch completeRecreate(entry, response: response) {
             case .done:
-                replay(from: next)
+                replayNext()
             case .unexpected(let unexpected):
                 transportFailure(entry, error: unexpected, message: "Unexpected answer for queue entry \(entry.sequence)")
             case .storeFailure(let storeError):
                 failSync(queueSync, failureMessage: "Could not update the store after queue entry \(entry.sequence)", error: storeError)
             case .recordError(let rejected):
-                if permanentFailure(entry, error: rejected) { replay(from: next) }
+                if permanentFailure(entry, error: rejected) { replayNext() }
             }
         }, failBlock: { [self] failure in
             let failure = failure ?? QueueSyncUpTarget.recordError("The re-create failed")
             if QueueSyncUpTarget.isTransportError(failure) {
                 transportFailure(entry, error: failure, message: "Server call failed for queue entry \(entry.sequence)")
             } else if permanentFailure(entry, error: failure) {
-                replay(from: next)
+                replayNext()
             }
         })
     }
